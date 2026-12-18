@@ -4,8 +4,6 @@ from runtime.contract import Action, Decision
 from runtime.helpers import usd
 from runtime.world import WorldError
 
-MONEY_INTENTS = ("refund", "store_credit", "exchange", "replacement")
-
 
 def customer_text(event, read):
     if event.get("kind") != "ticket.created":
@@ -71,29 +69,6 @@ def _to_person(ticket_id, why, rules, notes=()):
     return Decision(actions=actions, summary=why, clauses=list(rules))
 
 
-def _requested_amount(reading, remaining):
-    """Only values the customer gives count, taken from reading.details, never the raw message."""
-    if reading is not None:
-        for k, v in (reading.details or {}).items():
-            key = k.lower()
-            if "amount" in key or "cents" in key or "price" in key:
-                digits = re.findall(r"\d+", str(v))
-                if digits:
-                    try:
-                        return min(int(digits[0]), remaining)
-                    except (TypeError, ValueError):
-                        return remaining
-    return remaining
-
-
-def _money_reply(ticket_id, amount, how, rules):
-    return _reply(
-        ticket_id,
-        f"We've {how} {usd(amount)} ({amount} cents) to you, capped at what you paid "
-        f"(rule {', '.join(rules)}).",
-    )
-
-
 def decide(event, facts, reading):
     payload = event["payload"]
     ticket_id = payload["ticket_id"]
@@ -138,15 +113,20 @@ def decide(event, facts, reading):
     credited = payments.get("credited", 0)
     remaining = max(paid - refunded - credited, 0)
 
-    base = _requested_amount(reading, remaining)
-    base = min(base, remaining)
-
     intent = (reading.intent or "other").lower()
 
     if intent == "store_credit":
-        amount = max(base, 0)
+        amount = min(max(remaining, 0), remaining)
         if amount <= 0:
-            return _to_person(ticket_id, "Nothing is left to credit on the order.", ["R1"], notes)
+            return Decision(
+                actions=[
+                    *notes,
+                    _reply(ticket_id, "We're sorry, there is nothing left to credit on this order (rule R1)."),
+                    _status(ticket_id, "solved"),
+                ],
+                summary="nothing left to credit",
+                clauses=["R1"],
+            )
         give = Action(
             tool="payments_issue_credit",
             args={
@@ -160,7 +140,11 @@ def decide(event, facts, reading):
             actions=[
                 *notes,
                 give,
-                _money_reply(ticket_id, amount, "issued as store credit", ["R1"]),
+                _reply(
+                    ticket_id,
+                    f"We've issued {usd(amount)} ({amount} cents) as store credit, capped at what you paid "
+                    f"(rule R1).",
+                ),
                 _status(ticket_id, "solved"),
             ],
             summary=f"issued {amount} cents of store credit",
@@ -176,12 +160,12 @@ def decide(event, facts, reading):
     )
 
     if intent in ("exchange", "replacement") or drastic:
-        # Replacement first, as the remedies order gives; the else branch holds the next remedy (refund, R1).
+        refund_amount = min(max(remaining, 0), remaining)
         refund_action = Action(
             tool="payments_refund",
             args={
                 "order_id": order_id,
-                "amount": base,
+                "amount": refund_amount,
                 "reason": f"refund after replacement unavailable, R1, ticket {ticket_id}",
             },
             key=["refund", order_id, ticket_id],
@@ -193,33 +177,35 @@ def decide(event, facts, reading):
             else_on=["out_of_stock"],
             else_actions=[refund_action],
         )
-        actions = [*notes, replace]
         if intent in ("exchange", "replacement"):
-            actions.append(
-                _reply(
-                    ticket_id,
-                    f"We're sending a replacement, and if that item is out of stock you'll be refunded "
-                    f"{usd(base)} ({base} cents) instead, capped at what you paid (rule R1).",
-                )
+            text = (
+                f"We're sending a replacement for your item. If that item is out of stock you'll be "
+                f"refunded {usd(refund_amount)} ({refund_amount} cents) instead, capped at what you paid "
+                f"(rule R1)."
             )
         else:
-            actions.append(
-                _reply(
-                    ticket_id,
-                    f"Sorry your item arrived faulty. We're sending a replacement; if it's out of stock "
-                    f"you'll be refunded {usd(base)} ({base} cents) instead, capped at what you paid (rule R1).",
-                )
+            text = (
+                f"Sorry your item is faulty. We're sending a replacement; if it's out of stock you'll be "
+                f"refunded {usd(refund_amount)} ({refund_amount} cents) instead, capped at what you paid "
+                f"(rule R1)."
             )
-        actions.append(_status(ticket_id, "solved"))
         return Decision(
-            actions=actions,
+            actions=[*notes, replace, _reply(ticket_id, text), _status(ticket_id, "solved")],
             summary="replacement with refund fallback",
             clauses=["R1"],
         )
 
-    refund_amount = min(max(base, 0), remaining)
+    refund_amount = min(max(remaining, 0), remaining)
     if refund_amount <= 0:
-        return _to_person(ticket_id, "Nothing is left to refund on the order.", ["R1"], notes)
+        return Decision(
+            actions=[
+                *notes,
+                _reply(ticket_id, "We're sorry, there is nothing left to refund on this order (rule R1)."),
+                _status(ticket_id, "solved"),
+            ],
+            summary="nothing left to refund",
+            clauses=["R1"],
+        )
 
     retry = Action(
         tool="payments_refund",
@@ -247,7 +233,12 @@ def decide(event, facts, reading):
         actions=[
             *notes,
             give,
-            _money_reply(ticket_id, refund_amount, "refunded", ["R1"]),
+            _reply(
+                ticket_id,
+                f"We've refunded {usd(refund_amount)} ({refund_amount} cents) to your payment method, "
+                f"capped at what you paid (rule R1).",
+                key=["reply", ticket_id, "refund"],
+            ),
             _status(ticket_id, "solved"),
         ],
         summary=f"refunded {refund_amount} cents",
